@@ -1,0 +1,109 @@
+name: Update prices
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Fetch prices
+        run: |
+          cat > /tmp/update.mjs <<'EOF'
+          import fs from "node:fs";
+          const FILE = "products.json", LOG = "update-log.txt";
+          const d = JSON.parse(fs.readFileSync(FILE, "utf8"));
+          const log = [];
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const jdate = () => new Intl.DateTimeFormat("fa-IR-u-ca-persian", { day: "numeric", month: "long", year: "numeric" }).format(new Date());
+          const norm = s => String(s || "")
+            .replace(/[٠-٩]/g, c => "٠١٢٣٤٥٦٧٨٩".indexOf(c))
+            .replace(/[۰-۹]/g, c => "۰۱۲۳۴۵۶۷۸۹".indexOf(c))
+            .replace(/ي/g, "ی").replace(/ك/g, "ک")
+            .replace(/[^\p{L}\p{N}]+/gu, " ").toLowerCase().trim();
+          async function getJson(url) {
+            for (let i = 0; i < 2; i++) {
+              try {
+                const r = await fetch(url, {
+                  headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36", "Accept": "application/json" },
+                  signal: AbortSignal.timeout(20000)
+                });
+                if (!r.ok) throw new Error("HTTP " + r.status);
+                return await r.json();
+              } catch (e) { if (i) throw e; await sleep(2000); }
+            }
+          }
+          async function torob(q) {
+            const j = await getJson("https://api.torob.com/v4/base-product/search/?page=0&sort=popularity&size=24&query=" + encodeURIComponent(q) + "&q=" + encodeURIComponent(q));
+            return (j.results || []).map(r => ({
+              t: (r.name1 || "") + " " + (r.name2 || ""),
+              p: Number(r.price) || Number(norm(r.price_text).replace(/\D/g, "")) || 0
+            })).filter(x => x.p > 0);
+          }
+          async function digikala(q) {
+            const j = await getJson("https://api.digikala.com/v1/search/?q=" + encodeURIComponent(q));
+            return ((j.data && j.data.products) || []).map(r => ({
+              t: (r.title_fa || "") + " " + (r.title_en || ""),
+              p: Math.round((((r.default_variant || {}).price || {}).selling_price || 0) / 10)
+            })).filter(x => x.p > 0);
+          }
+          function matches(list, tq) {
+            const UNITS = ["گرم", "گرمی", "کیلو", "کیلوگرم", "عددی", "عدد", "بسته"];
+            const toks = norm(tq).split(" ").filter(k => k && !UNITS.includes(k));
+            if (!toks.length) return [];
+            return list.filter(x => { const t = norm(x.t); return toks.every(k => t.includes(k)); });
+          }
+          let asked = 0, failed = 0, changed = 0, same = 0, skipped = 0;
+          for (const p of d.products || []) {
+            for (const o of p.opts || []) {
+              const label = p.name + " — " + o.l;
+              const q = o.tq || p.tq;
+              if (!q || o.kg || /برآورد|ثبت دستی|نبض قیمت|گزارش بازار/.test((o.l || "") + " " + (o.s || ""))) { skipped++; log.push("ردشد (دستی/برآورد): " + label); continue; }
+              const got = [], src = [];
+              for (const [name, fn] of [["ترب", torob], ["دیجی‌کالا", digikala]]) {
+                asked++;
+                try {
+                  const m = matches(await fn(q), q);
+                  if (m.length) { got.push(...m.map(x => x.p)); src.push(name); }
+                } catch (e) { failed++; log.push("خطا در " + name + " برای " + label + ": " + e.message); }
+                await sleep(1500);
+              }
+              got.sort((a, b) => a - b);
+              const low = got.slice(0, 3), need = o.p > 0 ? 1 : 2;
+              if (got.length < need) { log.push("نتیجهٔ مناسب پیدا نشد: " + label); continue; }
+              const np = low[Math.floor(low.length / 2)];
+              if (o.p > 0 && Math.abs(np - o.p) / o.p > 0.35) {
+                log.push("تغییر خیلی زیاد؛ اعمال نشد (بررسی کنید): " + label + " | قبلی " + o.p + " ← جدید " + np);
+                continue;
+              }
+              if (np !== o.p) { o.prev = o.p; o.p = np; changed++; log.push("تغییر: " + label + " | " + o.prev + " ← " + np); }
+              else { same++; }
+              o.d = jdate(); o.s = src.join(" و "); delete o.st; delete o.n;
+            }
+          }
+          const allFailed = asked > 0 && failed === asked;
+          if (!allFailed) { d.updated = jdate(); fs.writeFileSync(FILE, JSON.stringify(d, null, 1)); }
+          const head = allFailed
+            ? "نتیجه: همهٔ درخواست‌ها شکست خورد؛ احتمالاً ترب و دیجی‌کالا جلوی گیت‌هاب را گرفته‌اند. قیمت‌ها تغییر نکرد."
+            : "نتیجه: " + changed + " قیمت تغییر کرد، " + same + " بدون تغییر، " + skipped + " ردشد، " + failed + " خطا.";
+          fs.writeFileSync(LOG, jdate() + " " + new Date().toISOString() + "\n" + head + "\n\n" + log.join("\n") + "\n");
+          console.log(head); console.log(log.join("\n"));
+
+          EOF
+          node /tmp/update.mjs
+      - name: Commit changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add products.json update-log.txt
+          git diff --cached --quiet || git commit -m "Update prices"
+          git push
